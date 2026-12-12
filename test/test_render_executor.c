@@ -2664,6 +2664,300 @@ static void depth_and_strips(rt_executor *x)
     memcpy(colors, saved_colors, sizeof saved_colors);
 }
 
+/* A colour storage image shares the stencil's base, but uses four-byte texels and another tiling
+   mode. One lane changes only its first texel. Keep the latest stencil bytes through one owner,
+   A/B/A replacements, disjoint scissored writes and masked writes. Both depth views then compare
+   the shared plane, including the bytes changed by the colour store. */
+static void stencil_storage_alias(const rt_executor_memory *memory)
+{
+    enum { DEPTH = 0x3940000, OTHER_DEPTH = 0x3960000, STENCIL = 0x3980000, MARK = 0x3990000, TESTED = 0x3991000,
+           DRAW = 0xc1510000, COMPUTE = 0xc1520000, CODE = 0x3200, WIDTH = 256, HEIGHT = 128, PLANE_BYTES = WIDTH * HEIGHT,
+           COLOUR_PITCH = 128, MARK_VALUE = 0x7f, READBACK_TARGETS = 4,
+           PA_SC_MODE_CNTL_0 = 0xa292, PA_SC_VPORT_SCISSOR_0_TL = 0xa094, PA_SC_VPORT_SCISSOR_0_BR = 0xa095,
+           VPORT_SCISSOR_ENABLE = 2, WINDOW_OFFSET_DISABLE = 1u << 31 };
+    enum { SINGLE_OWNER, SHARED_REPLACE, SHARED_REGIONS, SHARED_MASKS, SHARED_CLEAR, SCENARIOS };
+    char error[256] = "";
+    for (unsigned scenario = SINGLE_OWNER; scenario < SCENARIOS; scenario++) {
+        rt_executor *x = NULL;
+        CHECK(rt_executor_open(memory, &x, error, sizeof error) == 0);
+        if (!x) return;
+        uint8_t *stencil_memory = (uint8_t *)(uintptr_t)at(STENCIL);
+        memset(stencil_memory, 0xa5, PLANE_BYTES + 1);
+        memset((void *)(uintptr_t)at(TESTED), 0, READBACK_TARGETS * SIZE * SIZE * sizeof(uint32_t));
+        uint32_t depth = (uint32_t)(at(DEPTH) >> 8);
+        const uint32_t stencil = (uint32_t)(at(STENCIL) >> 8);
+#define ALIASED_DEPTH {0xa010, 3}, {0xa011, 0x20000001}, {0xa014, depth}, {0xa015, stencil}, \
+                      {0xa016, (WIDTH / 8 - 1) | (HEIGHT / 8 - 1) << 11}, {0xa017, PLANE_BYTES / 64 - 1}, {0xa002, 0}
+        const unsigned owners = scenario == SINGLE_OWNER ? 1 : 2, draws = owners == 1 ? 1 : 3;
+        for (unsigned i = 0; i < draws; i++) {
+            depth = (uint32_t)(at(i == 1 ? OTHER_DEPTH : DEPTH) >> 8);
+            const uint32_t value = owners == 1 ? MARK_VALUE : 0x11 * (i + 1);
+            const uint32_t mask = scenario != SHARED_MASKS || i == 0 ? 0xff : i == 1 ? 0x0f : 0xf0;
+            const int scissor = scenario == SHARED_REGIONS && i != 0;
+            const uint32_t left = scissor && i == 1 ? SIZE / 2 : 0, right = scissor && i == 2 ? SIZE / 2 : SIZE;
+            const uint32_t ops = scenario == SHARED_CLEAR && i == 0 ? 0 : 0x30030;
+            const uint32_t mark[][2] = {ALIASED_DEPTH, {0xa10c, mask << 16 | 0xff00 | value}, {0xa10b, ops}, {0xa200, 1 | 7u << 8},
+                                       {PA_SC_MODE_CNTL_0, scissor ? VPORT_SCISSOR_ENABLE : 0},
+                                       {PA_SC_VPORT_SCISSOR_0_TL, WINDOW_OFFSET_DISABLE | left},
+                                       {PA_SC_VPORT_SCISSOR_0_BR, SIZE << 16 | right}};
+            const int ran = run_counted(x, DRAW, at(MARK), mark, sizeof mark / sizeof *mark, 3, error, sizeof error);
+            if (ran) fprintf(stderr, "stencil owner scenario %u, draw %u: %s\n", scenario, i, error);
+            CHECK(ran == 0);
+        }
+
+        memcpy((void *)(uintptr_t)at(CODE), image_clear_tile, sizeof image_clear_tile);
+        const uint64_t code = at(CODE);
+        const uint32_t shader[RT_COMPUTE_SHADER_WORDS] = {(uint32_t)(code >> 8), (uint32_t)(code >> 40), 3, 16 << 1, 1, 1, 1};
+        uint32_t image[8];
+        image_descriptor(image, at(STENCIL), 6, 7, SIZE, SIZE);
+        image[3] = (image[3] & ~0xfffu) | 0x3ac | 14u << 20; /* RGB with constant alpha, Thin2DThin */
+        image[4] = (COLOUR_PITCH - 1) << 13;
+        rt_render_forget(), rt_executor_reset(x);
+        CHECK(rt_render_record_compute_shader_at(COMPUTE + 0x10, shader) == 0);
+        CHECK(rt_render_record_user_data(COMPUTE, 0x20, RT_STAGE_COMPUTE, 8, image, 8, error, sizeof error) == 0);
+        const uint32_t one[3] = {1, 1, 1};
+        CHECK(rt_render_record_dispatch(COMPUTE, 0x30, one, error, sizeof error) == 0);
+        const int stored = rt_executor_run(x, COMPUTE, 0x40, error, sizeof error);
+        if (stored) fprintf(stderr, "colour storage over stencil: %s\n", error);
+        CHECK(stored == 0);
+        if (stored) {
+            rt_executor_close(x);
+            return;
+        }
+
+        const uint32_t packed = small_float_bits(0.25f, 6) | small_float_bits(0.5f, 6) << 11 | small_float_bits(0.75f, 5) << 22;
+        rt_tiling layout;
+        CHECK(rt_tiling_layout(0, 1, WIDTH, HEIGHT, &layout, error, sizeof error) == 0);
+        uint8_t expected[PLANE_BYTES] = {0};
+        for (unsigned y = 0; y < SIZE; y++)
+            for (unsigned px = 0; px < SIZE; px++) {
+                uint8_t value = 0x33;
+                if (scenario == SINGLE_OWNER) value = MARK_VALUE;
+                else if (scenario == SHARED_MASKS) value = 0x32;
+                else if (scenario == SHARED_REGIONS && px >= SIZE / 2) value = 0x22;
+                expected[rt_tiling_offset(&layout, px, y, 0)] = value;
+            }
+        memcpy(expected, &packed, sizeof packed);
+        unsigned wrong_bytes = 0;
+        for (unsigned i = 0; i < sizeof expected; i++)
+            wrong_bytes += stencil_memory[i] != expected[i];
+        if (wrong_bytes) fprintf(stderr, "stencil owner scenario %u: %u incorrect bytes\n", scenario, wrong_bytes);
+        CHECK(wrong_bytes == 0);
+        CHECK(stencil_memory[PLANE_BYTES] == 0xa5);
+
+        for (unsigned owner = 0; owner < owners; owner++) {
+            depth = (uint32_t)(at(owner ? OTHER_DEPTH : DEPTH) >> 8);
+            const unsigned references = scenario == SHARED_REGIONS ? 2 : 1;
+            for (unsigned i = 0; i < references; i++) {
+                const uint32_t reference = scenario == SINGLE_OWNER ? MARK_VALUE : scenario == SHARED_MASKS ? 0x32 : i ? 0x22 : 0x33;
+                const uint64_t target = at(TESTED) + (owner * 2 + i) * SIZE * SIZE * 4;
+                const uint32_t test[][2] = {ALIASED_DEPTH, {0xa10c, 0xffff00 | reference}, {0xa10b, 0}, {0xa200, 1 | 2u << 8}};
+                CHECK(run_counted(x, DRAW, target, test, sizeof test / sizeof *test, 3, error, sizeof error) == 0);
+                uint32_t pixels[SIZE * SIZE];
+                CHECK(rt_executor_read_target(x, target, pixels, SIZE, SIZE, error, sizeof error) == 0);
+                unsigned misses = 0;
+                for (unsigned y = 0; y < SIZE; y++)
+                    for (unsigned px = 0; px < SIZE; px++)
+                        misses += ((pixels[y * SIZE + px] >> 24) == 0xff) != (expected[rt_tiling_offset(&layout, px, y, 0)] == reference);
+                CHECK(misses == 0);
+            }
+        }
+        CHECK(memcmp(stencil_memory, expected, sizeof expected) == 0);
+        CHECK(stencil_memory[PLANE_BYTES] == 0xa5);
+#undef ALIASED_DEPTH
+        rt_executor_close(x);
+    }
+}
+
+/* The two aspects have independent layouts. A zero stencil base leaves its attachment private. */
+typedef struct {
+    uint64_t depth, stencil;
+    uint32_t width, height, span, slice, depth_tile, stencil_tile;
+} stencil_view;
+
+static int run_stencil_view(rt_executor *x, const stencil_view *v, uint64_t target, uint32_t reference, uint32_t mask,
+                            unsigned left, unsigned right, char error[256])
+{
+    const uint32_t registers[][2] = {
+        {0xa010, 3 | v->depth_tile << 20}, {0xa011, 1 | v->stencil_tile << 20},
+        {0xa014, (uint32_t)(v->depth >> 8)}, {0xa015, (uint32_t)(v->stencil >> 8)},
+        {0xa016, (v->width / 8 - 1) | (v->height / 8 - 1) << 11}, {0xa017, v->span / 64 - 1},
+        {0xa002, v->slice | v->slice << 13}, {0xa10c, mask << 16 | 0xff00 | reference},
+        {0xa10b, mask ? 0x30030 : 0}, {0xa200, 1 | (mask ? 7u : 2u) << 8},
+        {0xa292, 2}, {0xa094, 1u << 31 | left}, {0xa095, SIZE << 16 | right}
+    };
+    error[0] = 0;
+    return run_counted(x, 0xc1530000, target, registers, sizeof registers / sizeof *registers, 3, error, 256);
+}
+
+static void expected_stencil_write(uint8_t *expected, const stencil_view *v, uint64_t base, uint8_t reference, uint8_t mask,
+                                    unsigned left, unsigned right)
+{
+    rt_tiling layout;
+    char error[256];
+    CHECK(rt_tiling_layout(v->stencil_tile, 1, v->width, v->height, &layout, error, sizeof error) == 0);
+    for (unsigned y = 0; y < SIZE; y++)
+        for (unsigned col = left; col < right; col++) {
+            const uint64_t offset = v->stencil + (uint64_t)v->slice * v->span - base + rt_tiling_offset(&layout, col, y, 0);
+            expected[offset] = (expected[offset] & ~mask) | (reference & mask);
+        }
+}
+
+static void check_stencil_view(rt_executor *x, const stencil_view *v, const uint8_t *expected, uint64_t base, uint64_t target,
+                               uint8_t reference)
+{
+    char error[256];
+    const int ran = run_stencil_view(x, v, target, reference, 0, 0, SIZE, error);
+    if (ran) fprintf(stderr, "shared stencil compare: %s\n", error);
+    CHECK(ran == 0);
+    if (ran) return;
+    rt_tiling layout;
+    CHECK(rt_tiling_layout(v->stencil_tile, 1, v->width, v->height, &layout, error, sizeof error) == 0);
+    uint32_t pixels[SIZE * SIZE];
+    CHECK(rt_executor_read_target(x, target, pixels, SIZE, SIZE, error, sizeof error) == 0);
+    unsigned wrong = 0;
+    for (unsigned y = 0; y < SIZE; y++)
+        for (unsigned col = 0; col < SIZE; col++) {
+            const uint64_t offset = v->stencil + (uint64_t)v->slice * v->span - base + rt_tiling_offset(&layout, col, y, 0);
+            wrong += ((pixels[y * SIZE + col] >> 24) == 0xff) != (expected[offset] == reference);
+        }
+    if (wrong) fprintf(stderr, "stencil view %#llx, reference %#x: %u wrong pixels\n", (unsigned long long)v->depth, reference, wrong);
+    CHECK(wrong == 0);
+}
+
+/* B's first draw must load A, both for a partial write and a read-only EQUAL/KEEP test. A third
+   view takes and returns the same bytes; loading stencil must not invent valid depth for B. */
+static void stencil_late_views(const rt_executor_memory *memory)
+{
+    enum { DEPTH = 0x3a00000, STENCIL = 0x3a60000, TARGET = 0x3a80000, WIDTH = 256, HEIGHT = 128, BYTES = WIDTH * HEIGHT };
+    enum { PARTIAL_WRITE, READ_ONLY, THIRD_VIEW, SEPARATE_DEPTH_TILE, CASES };
+    char error[256];
+    for (unsigned scenario = 0; scenario < CASES; scenario++) {
+        rt_executor *x = NULL;
+        CHECK(rt_executor_open(memory, &x, error, sizeof error) == 0);
+        if (!x) return;
+        memset((void *)(uintptr_t)at(STENCIL), 0xa5, BYTES + 1);
+        memset((void *)(uintptr_t)at(TARGET), 0, 0x8000);
+        stencil_view views[3] = {{.depth = at(DEPTH), .stencil = at(STENCIL), .width = WIDTH, .height = HEIGHT, .span = BYTES}};
+        views[0].depth_tile = scenario == SEPARATE_DEPTH_TILE ? 1 : 0;
+        views[1] = views[0], views[1].depth = at(DEPTH + 0x20000), views[1].depth_tile = 0;
+        views[2] = views[1], views[2].depth = at(DEPTH + 0x40000);
+        uint8_t expected[BYTES] = {0};
+        CHECK(run_stencil_view(x, &views[0], at(TARGET), 0x11, 0xff, 0, SIZE, error) == 0);
+        expected_stencil_write(expected, &views[0], at(STENCIL), 0x11, 0xff, 0, SIZE);
+        if (scenario == READ_ONLY) {
+            check_stencil_view(x, &views[1], expected, at(STENCIL), at(TARGET + 0x1000), 0x11);
+            /* A loaded stencil aspect cannot satisfy a depth EQUAL test on B's unwritten depth. */
+            const uint32_t depth_test[][2] = {{0xa010, 3}, {0xa011, 1}, {0xa014, (uint32_t)(views[1].depth >> 8)},
+                {0xa015, (uint32_t)(at(STENCIL) >> 8)}, {0xa016, (WIDTH / 8 - 1) | (HEIGHT / 8 - 1) << 11},
+                {0xa017, BYTES / 64 - 1}, {0xa200, 2 | 2u << 4}};
+            CHECK(run_counted(x, 0xc1530000, at(TARGET + 0x2000), depth_test, sizeof depth_test / sizeof *depth_test, 3,
+                              error, sizeof error) == -1 && strstr(error, "no draw has written"));
+        } else {
+            CHECK(run_stencil_view(x, &views[1], at(TARGET), 0x22, 0xff, SIZE / 2, SIZE, error) == 0);
+            expected_stencil_write(expected, &views[1], at(STENCIL), 0x22, 0xff, SIZE / 2, SIZE);
+            if (scenario == THIRD_VIEW) {
+                CHECK(run_stencil_view(x, &views[2], at(TARGET), 3, 0x0f, 0, SIZE / 2, error) == 0);
+                expected_stencil_write(expected, &views[2], at(STENCIL), 3, 0x0f, 0, SIZE / 2);
+                CHECK(run_stencil_view(x, &views[0], at(TARGET), 0x44, 0xff, SIZE / 2, SIZE, error) == 0);
+                expected_stencil_write(expected, &views[0], at(STENCIL), 0x44, 0xff, SIZE / 2, SIZE);
+            }
+            for (unsigned i = 0; i < (scenario == THIRD_VIEW ? 3u : 2u); i++) {
+                check_stencil_view(x, &views[i], expected, at(STENCIL), at(TARGET + (1 + 2 * i) * 0x1000),
+                                   scenario == THIRD_VIEW ? 0x13 : 0x11);
+                check_stencil_view(x, &views[i], expected, at(STENCIL), at(TARGET + (2 + 2 * i) * 0x1000),
+                                   scenario == THIRD_VIEW ? 0x44 : 0x22);
+            }
+        }
+        CHECK(*(const uint8_t *)(uintptr_t)at(STENCIL + BYTES) == 0xa5);
+        rt_executor_close(x);
+    }
+}
+
+/* A cached stencil image is not permanent ownership of that memory. Switch to a partial overlap,
+   a wider plane or another slice, and return to both views without losing any backing bytes. */
+static void stencil_plane_reuse(const rt_executor_memory *memory)
+{
+    enum { DEPTH = 0x3b00000, STENCIL = 0x3ba0000, TARGET = 0x3bc0000, WIDTH = 256, HEIGHT = 128,
+           BYTES = WIDTH * HEIGHT, MEMORY_BYTES = 2 * BYTES + 256 };
+    enum { PARTIAL, WIDER, DISJOINT_OWNERS, SLICE, ZERO_BASE, ZERO_WIDER, ZERO_SLICE, CASES };
+    char error[256];
+    for (unsigned scenario = 0; scenario < CASES; scenario++) {
+        rt_executor *x = NULL;
+        CHECK(rt_executor_open(memory, &x, error, sizeof error) == 0);
+        if (!x) return;
+        memset((void *)(uintptr_t)at(STENCIL), 0xa5, MEMORY_BYTES);
+        memset((void *)(uintptr_t)at(TARGET), 0, 0x3000);
+        *(uint8_t *)(uintptr_t)at(STENCIL + MEMORY_BYTES) = 0xa5;
+        const int absent = scenario >= ZERO_BASE;
+        stencil_view a = {.depth = at(DEPTH), .stencil = absent ? 0 : at(STENCIL), .width = WIDTH, .height = HEIGHT, .span = BYTES};
+        stencil_view b = a;
+        b.depth += 0x40000;
+        if (scenario == PARTIAL) b.stencil += 256;
+        if (scenario == WIDER || scenario == DISJOINT_OWNERS || scenario == ZERO_WIDER) b.width *= 2, b.span *= 2;
+        if (scenario == SLICE) b.slice = 1, b.depth -= BYTES * 4, b.stencil -= BYTES;
+        if (scenario == ZERO_SLICE) b.slice = 1;
+        uint8_t expected[MEMORY_BYTES];
+        memset(expected, 0xa5, sizeof expected);
+        if (!absent) memset(expected, 0, BYTES); /* A starts cleared; bytes outside it retain the old memory. */
+        CHECK(run_stencil_view(x, &a, at(TARGET), 0x11, 0xff, 0, SIZE, error) == 0);
+        if (scenario == DISJOINT_OWNERS) {
+            stencil_view c = a;
+            c.depth += 0x20000, c.stencil += BYTES;
+            CHECK(run_stencil_view(x, &c, at(TARGET), 0x33, 0xff, 0, SIZE, error) == 0);
+            memset(expected + BYTES, 0, BYTES);
+            expected_stencil_write(expected, &c, at(STENCIL), 0x33, 0xff, 0, SIZE);
+        }
+        CHECK(run_stencil_view(x, &b, at(TARGET), 0x22, 0xff, SIZE / 2, SIZE, error) == 0);
+        if (absent) {
+            CHECK(run_stencil_view(x, &a, at(TARGET + 0x1000), 0x11, 0, 0, SIZE, error) == 0);
+            check_triangle(x, at(TARGET + 0x1000));
+            CHECK(run_stencil_view(x, &b, at(TARGET + 0x2000), 0x22, 0, 0, SIZE, error) == 0);
+            uint32_t pixels[SIZE * SIZE];
+            CHECK(rt_executor_read_target(x, at(TARGET + 0x2000), pixels, SIZE, SIZE, error, sizeof error) == 0);
+            for (unsigned y = 0; y < SIZE; y++)
+                for (unsigned col = 0; col < SIZE; col++) CHECK(((pixels[y * SIZE + col] >> 24) == 0xff) == (col >= SIZE / 2));
+        } else {
+            expected_stencil_write(expected, &a, at(STENCIL), 0x11, 0xff, 0, SIZE);
+            expected_stencil_write(expected, &b, at(STENCIL), 0x22, 0xff, SIZE / 2, SIZE);
+            check_stencil_view(x, &a, expected, at(STENCIL), at(TARGET + 0x1000), 0x11);
+            check_stencil_view(x, &b, expected, at(STENCIL), at(TARGET + 0x2000), 0x22);
+            /* Returning to A publishes B, and returning to B publishes A: every byte must agree. */
+        }
+        CHECK(memcmp((const void *)(uintptr_t)at(STENCIL), expected, sizeof expected) == 0);
+        CHECK(*(const uint8_t *)(uintptr_t)at(STENCIL + MEMORY_BYTES) == 0xa5);
+        rt_executor_close(x);
+    }
+}
+
+/* Unknown tiling, insufficient slice storage and a changed cached image still fail explicitly. */
+static void stencil_unsupported_views(const rt_executor_memory *memory)
+{
+    enum { DEPTH = 0x3c00000, STENCIL = 0x3c40000, TARGET = 0x3c60000, WIDTH = 256, HEIGHT = 128, BYTES = WIDTH * HEIGHT };
+    enum { UNKNOWN_TILE, SHORT_SPAN, CACHED_DEPTH_TILE, CACHED_STENCIL_TILE, ADJACENT, CASES };
+    char error[256];
+    for (unsigned scenario = 0; scenario < CASES; scenario++) {
+        rt_executor *x = NULL;
+        CHECK(rt_executor_open(memory, &x, error, sizeof error) == 0);
+        if (!x) return;
+        const stencil_view a = {.depth = at(DEPTH), .stencil = at(STENCIL), .width = WIDTH, .height = HEIGHT, .span = BYTES};
+        stencil_view b = a;
+        b.depth += 0x20000;
+        if (scenario == UNKNOWN_TILE || scenario == CACHED_STENCIL_TILE) b.stencil_tile = 1;
+        if (scenario == SHORT_SPAN) b.span /= 2;
+        if (scenario == CACHED_DEPTH_TILE || scenario == CACHED_STENCIL_TILE) b.depth = a.depth;
+        if (scenario == CACHED_DEPTH_TILE) b.depth_tile = 1;
+        if (scenario == ADJACENT) b.stencil += BYTES;
+        CHECK(run_stencil_view(x, &a, at(TARGET), 0x11, 0xff, 0, SIZE, error) == 0);
+        const int ran = run_stencil_view(x, &b, at(TARGET), 0x22, 0xff, 0, SIZE, error);
+        if (scenario == ADJACENT) CHECK(ran == 0);
+        else if (scenario == CACHED_DEPTH_TILE || scenario == CACHED_STENCIL_TILE)
+            CHECK(ran == -1 && strstr(error, "changed size or format or tiling"));
+        else CHECK(ran == -1 && strstr(error, "cannot copy the stencil plane"));
+        rt_executor_close(x);
+    }
+}
+
 /* A vertex shader calling a fetch shader (vertex_calling_fetch, fetch_position_color): its user data
    holds the fetch shader's address and a pointer to a table of the two vertex buffers' descriptors
    (32_32_32_32 float, DST_SEL x, y, z, w); the triangle draws the reference image. */
@@ -5261,6 +5555,380 @@ static void launch_compiles(const rt_executor_memory *shared)
     rmdir(directory);
 }
 
+/* The pipeline catalog (BB_PIPELINE_CATALOG): a run's draw pipeline is kept by its recipe; the next
+   executor, with empty translation and pipeline caches, translates its shaders and makes the pipeline
+   for a canonical render pass as it opens, so that the same draw with async_pipelines finds it in the
+   pipeline cache and is drawn at once (not left out), its shaders' translations found in the cache.
+   BB_LAUNCH_COMPILE=0 makes none. */
+static void launch_makes_pipelines(int fd)
+{
+    enum { PIPELINE_BUFFER = 0xc0e60000, PIPELINE_TARGET = 0x3640000 };
+    const rt_executor_memory memory = {fd, GUEST_SIZE, GUEST_BASE, NULL, NULL, NULL, NULL, 0, NULL, 1, NULL, 0, 0};
+    char directory[] = "/tmp/pb-recipes-XXXXXX", catalog[64], recipes[64], translations[2][64], pipelines[2][64], error[256] = "";
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(catalog, sizeof catalog, "%s/catalog.bin", directory);
+    snprintf(recipes, sizeof recipes, "%s/recipes.bin", directory);
+    for (int k = 0; k < 2; k++) {
+        snprintf(translations[k], sizeof translations[k], "%s/translations%d.bin", directory, k);
+        snprintf(pipelines[k], sizeof pipelines[k], "%s/pipelines%d.bin", directory, k);
+    }
+    setenv("BB_SHADER_CATALOG", catalog, 1);
+    setenv("BB_PIPELINE_CATALOG", recipes, 1);
+    /* run 0 makes the pipeline at its draw; run 1 at launch, with the second caches; run 2 has launch
+       compiles turned off */
+    for (int run = 0; run < 3; run++) {
+        setenv("BB_TRANSLATION_CACHE", translations[run ? 1 : 0], 1);
+        setenv("BB_PIPELINE_CACHE", pipelines[run ? 1 : 0], 1);
+        if (run == 2) setenv("BB_LAUNCH_COMPILE", "0", 1);
+        rt_executor *x = NULL;
+        const int opened = rt_executor_open(&memory, &x, error, sizeof error);
+        unsetenv("BB_LAUNCH_COMPILE");
+        CHECK(opened == 0);
+        if (opened) break;
+        size_t made_at_launch = 9, compiled = 9, found = 9, translated = 9;
+        rt_executor_launch_pipelines(x, &made_at_launch, &compiled);
+        CHECK(made_at_launch == (run == 1) && compiled == (run == 1));
+        uint32_t bgra[SIZE * SIZE];
+        int drawn = 0, tries = 0;
+        for (; tries < 3000 && !drawn; tries++) { /* run 0's first draw is left out while its pipeline is made */
+            rt_render_forget(), rt_executor_reset(x);
+            memset((void *)(uintptr_t)at(PIPELINE_TARGET), 0, SIZE * SIZE * 4);
+            const uint32_t size = record_draw(PIPELINE_BUFFER, at(PIPELINE_TARGET), COLOR_8_8_8_8, SWAP_STD, PERSP_CENTER);
+            CHECK(rt_executor_run(x, PIPELINE_BUFFER, size, error, sizeof error) == 0);
+            drawn = rt_executor_read_target(x, at(PIPELINE_TARGET), bgra, SIZE, SIZE, error, sizeof error) == 0 && bgra[SIZE * SIZE / 2 + SIZE / 2];
+            if (!drawn) usleep(1000);
+        }
+        CHECK(drawn);
+        /* drawn at once where the device found its pipeline in the cache; a device whose cache probe misses it
+           (Mesa's lavapipe does, for the canonical pass's pipeline) compiles it again and may leave it out */
+        size_t cached = 0, draw_compiled = 0;
+        rt_executor_draw_pipelines(x, &cached, &draw_compiled);
+        CHECK(cached + draw_compiled == 1);
+        if (run == 1 && cached) CHECK(tries == 1);
+        rt_executor_translations(x, &found, &translated);
+        CHECK(run == 0 ? found == 0 && translated == 2 : found == 2 && translated == 0);
+        rt_executor_close(x);
+    }
+    setenv("BB_SHADER_CATALOG", "", 1);
+    setenv("BB_PIPELINE_CATALOG", "", 1);
+    setenv("BB_TRANSLATION_CACHE", "", 1);
+    setenv("BB_PIPELINE_CACHE", "", 1);
+    unlink(catalog), unlink(recipes);
+    for (int k = 0; k < 2; k++) unlink(translations[k]), unlink(pipelines[k]);
+    rmdir(directory);
+}
+
+/* A draw's recipe is kept in the pipeline catalog once, though the executor's values in its shaders' keys
+   differ between runs (here the vertex copies' window, as a device may place a run's buffers elsewhere):
+   run 0 keeps it without the window, run 1 draws it with the window, and run 2 makes it once at launch. */
+static void launch_recipe_kept_once(int fd)
+{
+    enum { ONCE_BUFFER = 0xc0ed0000, ONCE_TARGET = 0x3880000 };
+    char directory[] = "/tmp/pb-once-XXXXXX", catalog[64], recipes[64], translations[64], error[256] = "";
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(catalog, sizeof catalog, "%s/catalog.bin", directory);
+    snprintf(recipes, sizeof recipes, "%s/recipes.bin", directory);
+    snprintf(translations, sizeof translations, "%s/translations.bin", directory);
+    setenv("BB_SHADER_CATALOG", catalog, 1); /* launch compiles need it */
+    setenv("BB_PIPELINE_CATALOG", recipes, 1);
+    setenv("BB_TRANSLATION_CACHE", translations, 1); /* a shader has a key (and a draw a recipe) with a cache */
+    for (int run = 0; run < 3; run++) {
+        const uint64_t window = run ? copy_window.base : 0, window_bytes = run ? copy_window.bytes : 0;
+        /* the watch in every run: the vertex set needs it (vertex_copies_open), so only the window differs */
+        const rt_executor_memory memory = {fd, GUEST_SIZE, GUEST_BASE, report_writes_in_ranges, NULL, NULL, NULL, 0, NULL, 0, NULL, window,
+                                           window_bytes};
+        rt_executor *x = NULL;
+        const int opened = rt_executor_open(&memory, &x, error, sizeof error);
+        CHECK(opened == 0);
+        if (opened) break;
+        size_t made_at_launch = 9, compiled = 9;
+        rt_executor_launch_pipelines(x, &made_at_launch, &compiled);
+        CHECK(made_at_launch == (run ? 1u : 0u));
+        size_t shaders = 0, translated = 0, shaders_compiled = 0;
+        rt_executor_launch_compiles(x, &shaders, &translated, &shaders_compiled); /* the launch's, run 0's recipe's shaders among them */
+        /* Without a changed vertex key, an unzeroed recipe key could pass this test. */
+        if (run == 1) CHECK(translated > 0);
+        uint32_t bgra[SIZE * SIZE];
+        rt_render_forget(), rt_executor_reset(x);
+        memset((void *)(uintptr_t)at(ONCE_TARGET), 0, SIZE * SIZE * 4);
+        const uint32_t size = record_draw(ONCE_BUFFER, at(ONCE_TARGET), COLOR_8_8_8_8, SWAP_STD, PERSP_CENTER);
+        CHECK(rt_executor_run(x, ONCE_BUFFER, size, error, sizeof error) == 0);
+        CHECK(rt_executor_read_target(x, at(ONCE_TARGET), bgra, SIZE, SIZE, error, sizeof error) == 0 && bgra[SIZE * SIZE / 2 + SIZE / 2]);
+        rt_executor_close(x);
+    }
+    setenv("BB_SHADER_CATALOG", "", 1);
+    setenv("BB_PIPELINE_CATALOG", "", 1);
+    setenv("BB_TRANSLATION_CACHE", "", 1);
+    unlink(catalog), unlink(recipes), unlink(translations);
+    rmdir(directory);
+}
+
+/* A launch worker held as it starts making a draw pipeline (rt_executor_set_launch_pipeline_hook) until
+   launch_held_release is set; launch_held_entered counts the workers held. */
+static atomic_int launch_held_entered, launch_held_release;
+
+static void hold_launch_pipeline(size_t pipeline)
+{
+    (void)pipeline;
+    atomic_fetch_add(&launch_held_entered, 1);
+    while (!atomic_load(&launch_held_release)) usleep(1000);
+}
+
+/* Lets the held launch worker go a moment after the draw that must wait for it has started. */
+static void *release_launch_pipeline(void *unused)
+{
+    (void)unused;
+    usleep(300000);
+    atomic_store(&launch_held_release, 1);
+    return NULL;
+}
+
+static uint32_t launch_held_draw(rt_executor *x, uint32_t buffer, uint32_t target, uint32_t *bgra)
+{
+    char error[256] = "";
+    rt_render_forget(), rt_executor_reset(x);
+    memset((void *)(uintptr_t)at(target), 0, SIZE * SIZE * 4);
+    const uint32_t size = record_draw(buffer, at(target), COLOR_8_8_8_8, SWAP_STD, PERSP_CENTER);
+    CHECK(rt_executor_run(x, buffer, size, error, sizeof error) == 0);
+    if (rt_executor_read_target(x, at(target), bgra, SIZE, SIZE, error, sizeof error)) return 0;
+    return bgra[SIZE * SIZE / 2 + SIZE / 2];
+}
+
+/* A draw whose recipe a launch worker is still making is left out for a second at most: it is left out
+   while the worker is held, and the first draw more than a second after the first one met the recipe
+   waits for the worker (released while that draw waits) and is drawn, though the worker still makes
+   the pipeline when the draw starts. */
+static void launch_pipeline_skip_deadline(int fd)
+{
+    enum { HELD_BUFFER = 0xc0e70000, HELD_TARGET = 0x3680000 };
+    const rt_executor_memory memory = {fd, GUEST_SIZE, GUEST_BASE, NULL, NULL, NULL, NULL, 0, NULL, 1, NULL, 0, 0};
+    char directory[] = "/tmp/pb-held-XXXXXX", catalog[64], recipes[64], translations[2][64], pipelines[2][64], error[256] = "";
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(catalog, sizeof catalog, "%s/catalog.bin", directory);
+    snprintf(recipes, sizeof recipes, "%s/recipes.bin", directory);
+    for (int k = 0; k < 2; k++) {
+        snprintf(translations[k], sizeof translations[k], "%s/translations%d.bin", directory, k);
+        snprintf(pipelines[k], sizeof pipelines[k], "%s/pipelines%d.bin", directory, k);
+    }
+    setenv("BB_SHADER_CATALOG", catalog, 1);
+    setenv("BB_PIPELINE_CATALOG", recipes, 1);
+    uint32_t bgra[SIZE * SIZE];
+    /* run 0 keeps the draw's recipe; run 1, with empty caches, has its launch worker held on it */
+    for (int run = 0; run < 2; run++) {
+        setenv("BB_TRANSLATION_CACHE", translations[run], 1);
+        setenv("BB_PIPELINE_CACHE", pipelines[run], 1);
+        atomic_store(&launch_held_entered, 0), atomic_store(&launch_held_release, 0);
+        if (run == 1) rt_executor_set_launch_pipeline_hook(hold_launch_pipeline);
+        rt_executor *x = NULL;
+        const int opened = rt_executor_open(&memory, &x, error, sizeof error);
+        CHECK(opened == 0);
+        if (opened) {
+            rt_executor_set_launch_pipeline_hook(NULL);
+            break;
+        }
+        if (run == 0) {
+            int drawn = 0;
+            for (int tries = 0; tries < 3000 && !drawn; tries++)
+                if (!(drawn = launch_held_draw(x, HELD_BUFFER, HELD_TARGET, bgra) != 0)) usleep(1000);
+            CHECK(drawn);
+        } else {
+            for (int tries = 0; tries < 10000 && !atomic_load(&launch_held_entered); tries++) usleep(1000);
+            CHECK(atomic_load(&launch_held_entered) == 1);
+            CHECK(launch_held_draw(x, HELD_BUFFER, HELD_TARGET, bgra) == 0); /* left out: the recipe is being made */
+            usleep(1100000); /* past the second a draw may be left out, the worker still held */
+            CHECK(atomic_load(&launch_held_entered) == 1 && !atomic_load(&launch_held_release));
+            pthread_t releaser;
+            const int started = pthread_create(&releaser, NULL, release_launch_pipeline, NULL);
+            CHECK(started == 0);
+            if (started) atomic_store(&launch_held_release, 1);
+            CHECK(launch_held_draw(x, HELD_BUFFER, HELD_TARGET, bgra) != 0); /* waited for the worker, then drawn */
+            CHECK(atomic_load(&launch_held_release)); /* it returned only after the worker was let go */
+            if (started == 0) pthread_join(releaser, NULL);
+        }
+        rt_executor_close(x);
+        rt_executor_set_launch_pipeline_hook(NULL);
+    }
+    setenv("BB_SHADER_CATALOG", "", 1);
+    setenv("BB_PIPELINE_CATALOG", "", 1);
+    setenv("BB_TRANSLATION_CACHE", "", 1);
+    setenv("BB_PIPELINE_CACHE", "", 1);
+    unlink(catalog), unlink(recipes);
+    for (int k = 0; k < 2; k++) unlink(translations[k]), unlink(pipelines[k]);
+    rmdir(directory);
+}
+
+/* Launch workers held as they start making chosen draw pipelines (bit i of launch_holding: the pipeline
+   catalog's pipeline i) until their bit is cleared; launch_entering has the bits of those that started,
+   launch_done how much launch work is done (rt_executor_memory's launch_progress). */
+static atomic_int launch_holding, launch_entering;
+static atomic_size_t launch_done;
+
+static void hold_chosen_launch_pipelines(size_t pipeline)
+{
+    const int bit = pipeline < 8 ? 1 << pipeline : 0;
+    atomic_fetch_or(&launch_entering, bit);
+    while (atomic_load(&launch_holding) & bit) usleep(1000);
+}
+
+static void note_launch_done(size_t done, size_t count)
+{
+    (void)count;
+    atomic_store(&launch_done, done);
+}
+
+/* Draw pipeline workers held as they take a pipeline to make (rt_executor_set_pipeline_job_hook) while
+   pipeline_jobs_held is set. */
+static atomic_int pipeline_jobs_held;
+
+static void hold_pipeline_jobs(void)
+{
+    while (atomic_load(&pipeline_jobs_held)) usleep(1000);
+}
+
+/* Lets the held draw pipeline workers go a moment after the draw that must wait for them has started. */
+static void *release_pipeline_jobs(void *unused)
+{
+    (void)unused;
+    usleep(300000);
+    atomic_store(&pipeline_jobs_held, 0);
+    return NULL;
+}
+
+static uint64_t test_now_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+/* Sleeps until at, a test_now_ns time. */
+static void sleep_until_ns(uint64_t at)
+{
+    const uint64_t now = test_now_ns();
+    if (at > now) usleep((useconds_t)((at - now) / 1000));
+}
+
+/* Waits up to 10 s for launch_done to reach done; whether it did. */
+static int launch_done_reaches(size_t done)
+{
+    for (int tries = 0; tries < 10000 && atomic_load(&launch_done) < done; tries++) usleep(1000);
+    return atomic_load(&launch_done) >= done;
+}
+
+/* A draw left out while a launch worker made its recipe's pipeline is left out for a second in all, though
+   the worker finishes between draws: the first draw more than a second after it is drawn, whether the
+   other launch work is done or not, with the pipeline cache not used to find pipelines
+   (RT_PIPELINE_PROBE_NONE, as without VK_EXT_pipeline_creation_cache_control) or not holding the draw's
+   (RT_PIPELINE_PROBE_MISS), rather than its pipeline going to the workers for another second. And a
+   draw left out again by the draw pipeline workers after the launch worker is done counts the second
+   from the first draw left out: the first draw past it waits for them (held until it has started). */
+static void launch_pipeline_skip_completed(int fd)
+{
+    enum { DRAWS = 2, FIRST_BUFFER = 0xc0e80000, SECOND_BUFFER = 0xc0e90000, FIRST_TARGET = 0x3700000, SECOND_TARGET = 0x3780000 };
+    const uint32_t buffers[DRAWS] = {FIRST_BUFFER, SECOND_BUFFER}, targets[DRAWS] = {FIRST_TARGET, SECOND_TARGET};
+    const uint32_t swaps[DRAWS] = {SWAP_STD, SWAP_ALT}; /* two recipes: R8G8B8A8 and B8G8R8A8 targets */
+    const rt_executor_memory memory = {fd, GUEST_SIZE, GUEST_BASE, NULL, NULL, NULL, NULL, 0, NULL, 1, note_launch_done, 0, 0};
+    char directory[] = "/tmp/pb-done-XXXXXX", catalog[64], recipes[64], translations[64], pipelines[64], error[256] = "";
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(catalog, sizeof catalog, "%s/catalog.bin", directory);
+    snprintf(recipes, sizeof recipes, "%s/recipes.bin", directory);
+    snprintf(translations, sizeof translations, "%s/translations.bin", directory);
+    snprintf(pipelines, sizeof pipelines, "%s/pipelines.bin", directory);
+    setenv("BB_SHADER_CATALOG", catalog, 1);
+    setenv("BB_PIPELINE_CATALOG", recipes, 1);
+    setenv("BB_TRANSLATION_CACHE", translations, 1); /* the catalogs are kept beside the translations */
+    setenv("BB_PIPELINE_CACHE", pipelines, 1);
+    uint32_t bgra[SIZE * SIZE];
+    /* the first run keeps the two draws' recipes, in order: the first draw's is the catalog's pipeline 0 */
+    rt_executor *x = NULL;
+    int opened = rt_executor_open(&memory, &x, error, sizeof error);
+    CHECK(opened == 0);
+    if (opened == 0) {
+        for (size_t d = 0; d < DRAWS; d++) {
+            int drawn = 0;
+            for (int tries = 0; tries < 3000 && !drawn; tries++) {
+                rt_render_forget(), rt_executor_reset(x);
+                memset((void *)(uintptr_t)at(targets[d]), 0, SIZE * SIZE * 4);
+                const uint32_t size = record_draw(buffers[d], at(targets[d]), COLOR_8_8_8_8, swaps[d], PERSP_CENTER);
+                CHECK(rt_executor_run(x, buffers[d], size, error, sizeof error) == 0);
+                drawn = rt_executor_read_target(x, at(targets[d]), bgra, SIZE, SIZE, error, sizeof error) == 0 && bgra[SIZE * SIZE / 2 + SIZE / 2];
+                if (!drawn) usleep(1000);
+            }
+            CHECK(drawn);
+        }
+        rt_executor_close(x);
+    }
+    const int probes[2] = {RT_PIPELINE_PROBE_NONE, RT_PIPELINE_PROBE_MISS};
+    for (int run = 0; opened == 0 && run < 4; run++) {
+        const int remaining = run & 1; /* the second recipe's worker still held at the late draw */
+        unlink(pipelines);
+        setenv("BB_PIPELINE_CACHE", pipelines, 1);
+        rt_executor_set_pipeline_probe(probes[run >> 1]);
+        atomic_store(&launch_holding, remaining ? 3 : 1), atomic_store(&launch_entering, 0), atomic_store(&launch_done, 0);
+        rt_executor_set_launch_pipeline_hook(hold_chosen_launch_pipelines);
+        x = NULL;
+        opened = rt_executor_open(&memory, &x, error, sizeof error);
+        CHECK(opened == 0);
+        if (opened == 0) {
+            for (int tries = 0; tries < 10000 && !(atomic_load(&launch_entering) & 1); tries++) usleep(1000);
+            CHECK(atomic_load(&launch_entering) & 1);
+            CHECK(launch_held_draw(x, FIRST_BUFFER, FIRST_TARGET, bgra) == 0); /* left out: its recipe is being made */
+            atomic_fetch_and(&launch_holding, ~1);
+            CHECK(launch_done_reaches(remaining ? 1 : DRAWS)); /* the worker done with it */
+            usleep(1100000); /* past the second the draw may be left out */
+            CHECK(atomic_load(&launch_done) == (remaining ? 1u : (size_t)DRAWS));
+            CHECK(launch_held_draw(x, FIRST_BUFFER, FIRST_TARGET, bgra) != 0); /* drawn, not left to the workers again */
+            CHECK(!remaining || atomic_load(&launch_done) == 1); /* the other recipe still being made */
+            atomic_store(&launch_holding, 0);
+            rt_executor_close(x);
+        }
+        rt_executor_set_launch_pipeline_hook(NULL);
+        rt_executor_set_pipeline_probe(RT_PIPELINE_PROBE_DEVICE);
+    }
+    if (opened == 0) { /* the draw pipeline workers held from the second draw on, the other recipe's launch worker throughout */
+        unlink(pipelines);
+        rt_executor_set_pipeline_probe(RT_PIPELINE_PROBE_NONE);
+        atomic_store(&launch_holding, 3), atomic_store(&launch_entering, 0), atomic_store(&launch_done, 0);
+        atomic_store(&pipeline_jobs_held, 1);
+        rt_executor_set_launch_pipeline_hook(hold_chosen_launch_pipelines);
+        rt_executor_set_pipeline_job_hook(hold_pipeline_jobs);
+        x = NULL;
+        opened = rt_executor_open(&memory, &x, error, sizeof error);
+        CHECK(opened == 0);
+        if (opened == 0) {
+            for (int tries = 0; tries < 10000 && !(atomic_load(&launch_entering) & 1); tries++) usleep(1000);
+            CHECK(atomic_load(&launch_entering) & 1);
+            CHECK(launch_held_draw(x, FIRST_BUFFER, FIRST_TARGET, bgra) == 0); /* left out: its recipe is being made */
+            const uint64_t first = test_now_ns(); /* after the first draw was left out */
+            atomic_fetch_and(&launch_holding, ~1);
+            CHECK(launch_done_reaches(1)); /* the worker done with it */
+            sleep_until_ns(first + 500000000u);
+            CHECK(launch_held_draw(x, FIRST_BUFFER, FIRST_TARGET, bgra) == 0); /* left out: a held worker makes it */
+            CHECK(test_now_ns() - first < 900000000u); /* within the second from the first draw left out */
+            sleep_until_ns(first + 1100000000u);
+            pthread_t releaser;
+            const int started = pthread_create(&releaser, NULL, release_pipeline_jobs, NULL);
+            CHECK(started == 0);
+            if (started) atomic_store(&pipeline_jobs_held, 0);
+            CHECK(launch_held_draw(x, FIRST_BUFFER, FIRST_TARGET, bgra) != 0); /* waited for the worker, then drawn */
+            CHECK(!atomic_load(&pipeline_jobs_held)); /* it returned only after the worker was let go */
+            if (started == 0) pthread_join(releaser, NULL);
+            atomic_store(&pipeline_jobs_held, 0), atomic_store(&launch_holding, 0);
+            rt_executor_close(x);
+        }
+        atomic_store(&pipeline_jobs_held, 0), atomic_store(&launch_holding, 0);
+        rt_executor_set_launch_pipeline_hook(NULL);
+        rt_executor_set_pipeline_job_hook(NULL);
+        rt_executor_set_pipeline_probe(RT_PIPELINE_PROBE_DEVICE);
+    }
+    setenv("BB_SHADER_CATALOG", "", 1);
+    setenv("BB_PIPELINE_CATALOG", "", 1);
+    setenv("BB_TRANSLATION_CACHE", "", 1);
+    setenv("BB_PIPELINE_CACHE", "", 1);
+    unlink(catalog), unlink(recipes), unlink(translations), unlink(pipelines);
+    rmdir(directory);
+}
+
 /* With async_pipelines, the first draw with a pipeline neither made nor cached is left out while a worker
    thread makes the pipeline (the target keeps its zeroed memory), and a later run of the same buffer
    draws it. */
@@ -5297,11 +5965,192 @@ static void async_pipelines(int fd)
     rt_executor_close(x);
 }
 
+/* Bind the same linear RGBA8 view either for a one-texel store or as the source of a copy to
+   unrelated memory. A source-only binding exercises publication without an alias write-back. */
+static int stencil_colour_dispatch(rt_executor *x, uint64_t address, int read_only, char error[256])
+{
+    enum { CODE = 0x3400, OUTPUT = 0x3ee0000, COMPUTE = 0xc1540000 };
+    const uint32_t *program = read_only ? image_copy : image_clear_tile;
+    const size_t bytes = read_only ? sizeof image_copy : sizeof image_clear_tile;
+    memcpy((void *)(uintptr_t)at(CODE), program, bytes);
+    if (!read_only) {
+        uint32_t *words = (uint32_t *)(uintptr_t)at(CODE);
+        words[1] = 0x3f800000, words[2] = 0x7e0a0280, words[4] = 0x3f800000; /* exact UNORM (1, 0, 1, 1) */
+    }
+    const uint64_t code = at(CODE);
+    const uint32_t shader[RT_COMPUTE_SHADER_WORDS] = {(uint32_t)(code >> 8), (uint32_t)(code >> 40), 3, 16 << 1, 1, 1, 1};
+    uint32_t images[16];
+    image_descriptor(images, address, COLOR_8_8_8_8, 0, SIZE, SIZE);
+    image_descriptor(images + 8, at(OUTPUT), COLOR_8_8_8_8, 0, SIZE, SIZE);
+    images[3] |= 8u << 20, images[11] |= 8u << 20; /* linear aligned */
+    rt_render_forget(), rt_executor_reset(x);
+    CHECK(rt_render_record_compute_shader_at(COMPUTE + 0x10, shader) == 0);
+    CHECK(rt_render_record_user_data(COMPUTE, 0x20, RT_STAGE_COMPUTE, read_only ? 0 : 8, images, 8, error, 256) == 0);
+    if (read_only) CHECK(rt_render_record_user_data(COMPUTE, 0x30, RT_STAGE_COMPUTE, 8, images + 8, 8, error, 256) == 0);
+    const uint32_t one[3] = {1, 1, 1};
+    CHECK(rt_render_record_dispatch(COMPUTE, 0x40, one, error, 256) == 0);
+    size_t count = 0;
+    uint64_t ticket = 0;
+    const rt_render_call *calls = rt_render_submitted(COMPUTE, 0x50, &count);
+    if (rt_executor_record_calls(x, calls, count, &ticket, error, 256)) return -1;
+    return rt_executor_finish(x, error, 256);
+}
+
+static uint32_t rgba_from_bgra(uint32_t p)
+{
+    return (p & 0xff00ff00u) | (p >> 16 & 0xff) | (p & 0xff) << 16;
+}
+
+/* Guarded colour draws stay off the backing memory until an explicit handoff. Check both
+   publication sites, an alias also matching a colour target, and a second store followed by a
+   stencil write: the cached storage image must not supersede those later stencil bytes. */
+static void stencil_colour_handoffs(const rt_executor_memory *memory)
+{
+    enum { DEPTH = 0x3d00000, STENCIL = 0x3da0000, TARGET = 0x3dc0000, WIDTH = 256, HEIGHT = 128, BYTES = WIDTH * HEIGHT };
+    enum { RELOAD_AFTER_COLOUR, READ_AFTER_COLOUR, STORE_OVER_COLOUR, SECOND_STORE, CASES };
+    char error[256];
+    for (unsigned scenario = 0; scenario < CASES; scenario++) {
+        rt_executor_memory with_guard = *memory;
+        with_guard.guard = test_guard, with_guard.unguard = test_unguard;
+        guarded.answer = 0;
+        rt_executor *x = NULL;
+        CHECK(rt_executor_open(&with_guard, &x, error, sizeof error) == 0);
+        if (!x) return;
+        memset((void *)(uintptr_t)at(STENCIL), 0, BYTES + 1);
+        *(uint8_t *)(uintptr_t)at(STENCIL + BYTES) = 0xa5;
+        memset((void *)(uintptr_t)at(TARGET), 0, 0x3000);
+        stencil_view a = {.depth = at(DEPTH), .stencil = at(STENCIL), .width = WIDTH, .height = HEIGHT, .span = BYTES}, b = a;
+        b.depth += 0x40000;
+        uint8_t expected[BYTES] = {0};
+        CHECK(run_stencil_view(x, &a, at(TARGET), 0x11, 0xff, 0, SIZE, error) == 0);
+        expected_stencil_write(expected, &a, at(STENCIL), 0x11, 0xff, 0, SIZE);
+        if (scenario != SECOND_STORE) {
+            rt_render_forget(), rt_executor_reset(x);
+            uint32_t offset = record_setup(0xc1530000, at(STENCIL), COLOR_8_8_8_8, SWAP_STD, PERSP_CENTER);
+            CHECK(rt_render_record_register(0xc1530000, offset, 0xa200, 0, error, sizeof error) == 0);
+            size_t count = 0;
+            uint64_t ticket = 0;
+            const rt_render_call *calls = rt_render_submitted(0xc1530000, record_triangle_draw(0xc1530000, offset + 0x10), &count);
+            CHECK(rt_executor_record_calls(x, calls, count, &ticket, error, sizeof error) == 0);
+            CHECK(rt_executor_finish(x, error, sizeof error) == 0);
+            /* Read the image directly, without resolving the guarded target into guest memory. */
+            uint32_t pixels[SIZE * SIZE];
+            CHECK(rt_executor_read_target(x, at(STENCIL), pixels, SIZE, SIZE, error, sizeof error) == 0);
+            for (unsigned i = 0; i < SIZE * SIZE; i++) {
+                const uint32_t rgba = rgba_from_bgra(pixels[i]);
+                memcpy(expected + i * sizeof rgba, &rgba, sizeof rgba);
+            }
+            CHECK(*(const uint32_t *)(uintptr_t)at(STENCIL) == 0);
+        }
+        if (scenario == RELOAD_AFTER_COLOUR) {
+            check_stencil_view(x, &b, expected, at(STENCIL), at(TARGET + 0x1000), 0xff);
+        } else if (scenario == READ_AFTER_COLOUR) {
+            const int ran = stencil_colour_dispatch(x, at(STENCIL), 1, error);
+            if (ran) fprintf(stderr, "stencil colour read: %s\n", error);
+            CHECK(ran == 0);
+            uint32_t first;
+            memcpy(&first, expected, sizeof first);
+            CHECK(*(const uint32_t *)(uintptr_t)at(0x3ee0000) == first);
+        } else {
+            const int ran = stencil_colour_dispatch(x, at(STENCIL), 0, error);
+            if (ran) fprintf(stderr, "stencil colour store: %s\n", error);
+            CHECK(ran == 0);
+            const uint32_t stored = 0xffff00ffu; /* exact UNORM (1, 0, 1, 1), one texel */
+            memcpy(expected, &stored, sizeof stored);
+            if (scenario == SECOND_STORE) {
+                CHECK(run_stencil_view(x, &a, at(TARGET), 0x66, 0xff, SIZE / 2, SIZE, error) == 0);
+                expected_stencil_write(expected, &a, at(STENCIL), 0x66, 0xff, SIZE / 2, SIZE);
+                CHECK(stencil_colour_dispatch(x, at(STENCIL), 0, error) == 0);
+                CHECK(run_stencil_view(x, &a, at(TARGET), 0x77, 0xff, 0, SIZE / 2, error) == 0);
+                expected_stencil_write(expected, &a, at(STENCIL), 0x77, 0xff, 0, SIZE / 2);
+                /* Publish through a different storage-image entry, leaving the first cached entry
+                   untouched. A later colour target must load these bytes, not take that old image. */
+                CHECK(stencil_colour_dispatch(x, at(STENCIL + 256), 1, error) == 0);
+                const uint32_t keep[][2] = {{0xa200, 0}, {0xa010, 0}, {0xa011, 0}, {0xa1e0, 1u << 30 | 1u << 8}};
+                CHECK(run_counted(x, 0xc1530000, at(STENCIL), keep, sizeof keep / sizeof *keep, 3, error, sizeof error) == 0);
+                uint32_t pixels[SIZE * SIZE];
+                CHECK(rt_executor_read_target(x, at(STENCIL), pixels, SIZE, SIZE, error, sizeof error) == 0);
+                for (unsigned i = 0; i < SIZE * SIZE; i++) {
+                    uint32_t wanted;
+                    memcpy(&wanted, expected + i * sizeof wanted, sizeof wanted);
+                    CHECK(rgba_from_bgra(pixels[i]) == wanted);
+                }
+            } else {
+                check_stencil_view(x, &b, expected, at(STENCIL), at(TARGET + 0x1000), 0xff);
+            }
+        }
+        CHECK(memcmp((const void *)(uintptr_t)at(STENCIL), expected, sizeof expected) == 0);
+        CHECK(*(const uint8_t *)(uintptr_t)at(STENCIL + BYTES) == 0xa5);
+        rt_executor_close(x);
+    }
+}
+
+/* A read-only view starting below the S8 base can still reach it. Each case starts with a fresh
+   executor and backing memory: the aligned control must not publish the shifted case's dirty data. */
+static void stencil_read_only_overlap(const rt_executor_memory *memory)
+{
+    enum { DEPTH = 0x3c00000, STENCIL = 0x3c40000, TARGET = 0x3c80000, OUTPUT = 0x3c90000,
+           CODE = 0x3500, COMPUTE = 0xc1550000, WIDTH = 256, HEIGHT = 128, PLANE_BYTES = WIDTH * HEIGHT,
+           PREFIX = 256, IMAGE_WIDTH = 128, INLINE_ZERO = 128 };
+    enum { ALIGNED, FROM_BELOW, ADJACENT, CASES };
+    char error[256] = "";
+    for (unsigned scenario = 0; scenario < CASES; scenario++) {
+        rt_executor_memory with_guard = *memory;
+        with_guard.guard = test_guard, with_guard.unguard = test_unguard;
+        guarded.answer = 0;
+        rt_executor *x = NULL;
+        CHECK(rt_executor_open(&with_guard, &x, error, sizeof error) == 0);
+        if (!x) return;
+        memset((void *)(uintptr_t)at(STENCIL - PREFIX), 0xa5, PREFIX);
+        memset((void *)(uintptr_t)at(STENCIL), 0, PLANE_BYTES);
+        memset((void *)(uintptr_t)at(OUTPUT), 0, IMAGE_WIDTH * sizeof(uint32_t));
+        const stencil_view view = {.depth = at(DEPTH), .stencil = at(STENCIL), .width = WIDTH, .height = HEIGHT, .span = PLANE_BYTES};
+        CHECK(run_stencil_view(x, &view, at(TARGET), 0x11, 0xff, 0, SIZE, error) == 0);
+        CHECK(*(const uint32_t *)(uintptr_t)at(STENCIL) == 0); /* still only in the stencil attachment */
+
+        const uint32_t texel = scenario == ALIGNED ? 0 : scenario == FROM_BELOW ? PREFIX / 4 : PREFIX / 4 - 1;
+        const uint32_t width = scenario == ADJACENT ? PREFIX / 4 : IMAGE_WIDTH;
+        const uint64_t address = at(STENCIL) - (scenario == ALIGNED ? 0 : PREFIX), code = at(CODE);
+        uint32_t program[sizeof image_copy / sizeof *image_copy];
+        memcpy(program, image_copy, sizeof program);
+        program[0] = 0x7e020200u | (INLINE_ZERO + texel); /* v_mov_b32_e32 v1, the selected x; row stays 0 */
+        memcpy((void *)(uintptr_t)code, program, sizeof program);
+        const uint32_t shader[RT_COMPUTE_SHADER_WORDS] = {(uint32_t)(code >> 8), (uint32_t)(code >> 40), 3, 16 << 1, 1, 1, 1};
+        uint32_t images[16];
+        image_descriptor(images, address, COLOR_8_8_8_8, 0, width, 1);
+        image_descriptor(images + 8, at(OUTPUT), COLOR_8_8_8_8, 0, IMAGE_WIDTH, 1);
+        images[3] |= 8u << 20, images[11] |= 8u << 20; /* linear RGBA8 */
+        rt_render_forget(), rt_executor_reset(x);
+        CHECK(rt_render_record_compute_shader_at(COMPUTE + 0x10, shader) == 0);
+        CHECK(rt_render_record_user_data(COMPUTE, 0x20, RT_STAGE_COMPUTE, 0, images, 8, error, sizeof error) == 0);
+        CHECK(rt_render_record_user_data(COMPUTE, 0x30, RT_STAGE_COMPUTE, 8, images + 8, 8, error, sizeof error) == 0);
+        const uint32_t one[3] = {1, 1, 1};
+        CHECK(rt_render_record_dispatch(COMPUTE, 0x40, one, error, sizeof error) == 0);
+        size_t count = 0;
+        uint64_t ticket = 0;
+        const rt_render_call *calls = rt_render_submitted(COMPUTE, 0x50, &count);
+        const int ran = rt_executor_record_calls(x, calls, count, &ticket, error, sizeof error);
+        if (ran) fprintf(stderr, "read-only stencil view %u: %s\n", scenario, error);
+        CHECK(ran == 0);
+        CHECK(rt_executor_finish(x, error, sizeof error) == 0);
+        const uint32_t expected = scenario == ADJACENT ? 0xa5a5a5a5u : 0x11111111u;
+        const uint32_t *output = (const uint32_t *)(uintptr_t)at(OUTPUT);
+        if (output[texel] != expected)
+            fprintf(stderr, "read-only stencil view %u: copied %#x, expected %#x\n", scenario, output[texel], expected);
+        for (unsigned i = 0; i < IMAGE_WIDTH; i++) CHECK(output[i] == (i == texel ? expected : 0));
+        CHECK(*(const uint32_t *)(uintptr_t)at(STENCIL) == (scenario == ADJACENT ? 0 : 0x11111111u));
+        const uint8_t *prefix = (const uint8_t *)(uintptr_t)at(STENCIL - PREFIX);
+        for (unsigned i = 0; i < PREFIX; i++) CHECK(prefix[i] == 0xa5);
+        rt_executor_close(x);
+    }
+}
+
 int main(void)
 {
     setenv("BB_PIPELINE_CACHE", "", 0); /* no pipeline cache file in the user's cache, unless asked for */
     setenv("BB_TRANSLATION_CACHE", "", 0); /* nor a translation cache file */
     setenv("BB_SHADER_CATALOG", "", 0); /* nor a shader catalog */
+    setenv("BB_PIPELINE_CATALOG", "", 0); /* nor a pipeline catalog */
     /* nor the drivers' own shader caches on disk: async_pipelines needs a pipeline the compiler must make */
     setenv("__GL_SHADER_DISK_CACHE", "0", 0), setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
     const int fd = map_guest_memory();
@@ -5369,6 +6218,10 @@ int main(void)
     const uint32_t line_strips[][2] = {{0xc242, 5}};
     CHECK(run_with_registers(x, FOURTH, at(TARGET), line_strips, 1, 0, error, sizeof error) == -1 && strstr(error, "primitive type 5"));
     depth_and_strips(x);
+    stencil_storage_alias(&memory);
+    stencil_late_views(&memory);
+    stencil_plane_reuse(&memory);
+    stencil_unsupported_views(&memory);
     clip_control(x);
     multiple_targets(x);
     compute_cleared_target(x);
@@ -6075,8 +6928,14 @@ int main(void)
     image_allocation_pressure(&memory, VK_ERROR_OUT_OF_DEVICE_MEMORY, 1);
     image_allocation_pressure(&memory, VK_ERROR_OUT_OF_HOST_MEMORY, 1);
     pipeline_cache_file(&memory);
+    stencil_colour_handoffs(&memory);
+    stencil_read_only_overlap(&memory);
     launch_compiles(&memory);
     write_back_before_target_eviction(fd);
+    launch_makes_pipelines(fd);
+    launch_recipe_kept_once(fd);
+    launch_pipeline_skip_deadline(fd);
+    launch_pipeline_skip_completed(fd);
     rt_render_forget();
     munmap((void *)(uintptr_t)GUEST_BASE, GUEST_SIZE);
     close(fd);
